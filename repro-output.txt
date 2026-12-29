@@ -1,0 +1,145 @@
+================================================================================
+Homebrew 7.0.22 Sigstore attestation verification - reproduction log (excerpts)
+Environment: Ubuntu 24.04.5 LTS, x86_64, Linuxbrew at /home/linuxbrew/.linuxbrew
+Date of experiment: 2026-12-29 (JST)
+Note: network egress goes through a proxy (credentials omitted). ghcr.io blob
+downloads stalled in this VM, so GHCR objects were transported via a public
+mirror (ghcr.nju.edu.cn) with HOMEBREW_ARTIFACT_DOMAIN; all integrity anchors
+(formula SHA-256, manifest digests, Sigstore trusted root pinned in Homebrew)
+are independent of the transport.
+================================================================================
+
+--------------------------------------------------------------------------------
+[0] Bootstrap problem: Portable Ruby download from ghcr.io fails
+--------------------------------------------------------------------------------
+$ brew config   # first run triggers Portable Ruby download
+==> Downloading https://ghcr.io/v2/homebrew/core/portable-ruby/blobs/sha256:de39ccc6459a91489fbf5e34d4b556e6bfd20a53a0c8104d17ee84e7ab34334f
+... (progress, then)
+curl: (52) Empty reply from server
+
+Error: Failed to download ruby from the following locations:
+  - https://ghcr.io/v2/homebrew/core/portable-ruby/blobs/sha256:de39ccc6459a91489fbf5e34d4b556e6bfd20a53a0c8104d17ee84e7ab34334f
+Error: Failed to install Homebrew Portable Ruby and cannot find another Ruby 4.0!
+
+# Direct diagnosis: the same blob GET via curl received 0 bytes in 90 s
+# (token endpoint https://ghcr.io/token and github.com worked normally).
+
+--------------------------------------------------------------------------------
+[1] Workaround: fetch the tarball via a GHCR mirror, verify the pinned SHA-256,
+    seed Homebrew's cache, and let `brew vendor-install` do its own
+    checksum verification and pour.
+--------------------------------------------------------------------------------
+$ curl -sL -C - "https://ghcr.nju.edu.cn/v2/homebrew/core/portable-ruby/blobs/sha256:de39ccc6..."
+size=14408037
+$ sha256sum portable-ruby-4.0.10.tar.gz
+de39ccc6459a91489fbf5e34d4b556e6bfd20a53a0c8104d17ee84e7ab34334f
+# ^ identical to ruby_SHA pinned in
+#   Library/Homebrew/vendor/portable-ruby-x86_64-linux (Homebrew 7.0.22 source)
+
+$ brew vendor-install ruby
+==> Downloading https://ghcr.io/v2/homebrew/core/portable-ruby/blobs/sha256:de39ccc6...
+Already downloaded: /home/linuxbrew/.cache/Homebrew/portable-ruby-4.0.10.x86_64_linux.bottle.tar.gz
+==> Pouring portable-ruby-4.0.10.x86_64_linux.bottle.tar.gz
+
+$ brew config
+HOMEBREW_VERSION: 7.0.22
+ORIGIN: https://github.com/Homebrew/brew
+HEAD: 32a8866f741cf6a8768c5ce368005f2c52a9b1f0
+HOMEBREW_PREFIX: /home/linuxbrew/.linuxbrew
+Homebrew Ruby: 4.0.10 => /home/linuxbrew/.linuxbrew/Homebrew/Library/Homebrew/vendor/portable-ruby/4.0.10/bin/ruby
+OS: Ubuntu 24.04.5 LTS (noble)
+Host glibc: 2.39
+
+--------------------------------------------------------------------------------
+[2] `brew verify hello` - verify a bottle's attestation without installing
+--------------------------------------------------------------------------------
+$ HOMEBREW_DEVELOPER=1 brew verify hello
+✔︎ Bottle Manifest hello (2.12.3)
+==> hello--2.12.3.x86_64_linux.bottle.1.tar.gz has a valid attestation
+
+--------------------------------------------------------------------------------
+[3] Install WITH attestation verification enabled
+--------------------------------------------------------------------------------
+$ HOMEBREW_VERIFY_ATTESTATIONS=1 brew install --verbose hello
+==> Verifying checksum for 'ac88084d...--hello-2.12.3-1.bottle_manifest.json'
+==> Fetching downloads for: hello
+==> Verifying checksum for 'ac88084d...--hello-2.12.3-1.bottle_manifest.json'   (x2)
+==> Verifying checksum for 'd3cbfc18...--hello--2.12.3.x86_64_linux.bottle.1.tar.gz' (x2)
+✔︎ Bottle hello (2.12.3)
+==> Pouring hello--2.12.3.x86_64_linux.bottle.1.tar.gz
+==> Summary
+🍺  /home/linuxbrew/.linuxbrew/Cellar/hello/2.12.3: 58 files, 347.7KB
+
+# sha256 of the poured bottle file (matches formula checksum AND the
+# attestation subject digest):
+$ sha256sum hello--2.12.3.x86_64_linux.bottle.1.tar.gz
+ab40f4006173c63e0d138bdd2b6634ee467f4685c2b130a3edaa712bfee0809a
+# (the d3cbfc18... cache filename prefix is the download-URL hash, not the
+#  bottle checksum)
+
+$ hello --version
+hello (GNU Hello) 2.12.3
+
+--------------------------------------------------------------------------------
+[4] Install WITHOUT the env var (comparison; cache purged beforehand)
+--------------------------------------------------------------------------------
+$ brew install --verbose hello
+✔︎ Bottle Manifest hello (2.12.3)
+==> Fetching downloads for: hello
+==> Verifying checksum for 'ac88084d...--hello-2.12.3-1.bottle_manifest.json'   (x1)
+==> Verifying checksum for 'd3cbfc18...--hello--2.12.3.x86_64_linux.bottle.1.tar.gz' (x2)
+✔︎ Bottle hello (2.12.3)
+==> Pouring hello--2.12.3.x86_64_linux.bottle.1.tar.gz
+
+# Difference: with verification enabled, the manifest is re-read additional
+# times before pouring (the download queue's :verifying phase extracts and
+# verifies the bundle from the manifest; staging waits for it). On the
+# success path the check itself is silent (quiet during installs).
+
+--------------------------------------------------------------------------------
+[5] Env-var semantics (via `brew ruby -e 'puts Homebrew::EnvConfig.verify_attestations?'`)
+--------------------------------------------------------------------------------
+HOMEBREW_VERIFY_ATTESTATIONS=1                                  => true
+(unset)                                                         => false
+HOMEBREW_VERIFY_ATTESTATIONS=1 HOMEBREW_NO_VERIFY_ATTESTATIONS=1 => false
+HOMEBREW_NO_VERIFY_ATTESTATIONS=1                               => false
+
+--------------------------------------------------------------------------------
+[6] The bundle published with hello's bottle (from the OCI manifest
+    annotation `sh.brew.attestation`)
+--------------------------------------------------------------------------------
+mediaType: application/vnd.dev.sigstore.bundle.v0.3+json
+bundle size: 17,407 bytes; 35 subjects across 7 formulae
+             (hello, gmp, json-c, libtiff, lz4, pyenv, tmux - one publish
+              job attested all bottles it built)
+predicateType: https://slsa.dev/provenance/v1
+builder workflow: Homebrew/homebrew-core
+                  .github/workflows/publish-commit-bottles.yml (ref: refs/heads/main)
+subject (this bottle):
+  hello--2.12.3.x86_64_linux.bottle.1.tar.gz
+  sha256: ab40f4006173c63e0d138bdd2b6634ee467f4685c2b130a3edaa712bfee0809a
+
+--------------------------------------------------------------------------------
+[7] Verifier-level tests (scripts/attestation_verifier_test.rb, run via brew ruby)
+    Same entry points the installer uses.
+--------------------------------------------------------------------------------
+formula:        hello 2.12.3
+bottle file:    hello--2.12.3.x86_64_linux.bottle.1.tar.gz
+bottle sha256:  ab40f4006173c63e0d138bdd2b6634ee467f4685c2b130a3edaa712bfee0809a
+
+CASE1 installer entry point (check_formula_attestation): PASS
+      Rekor integrated time: 2026-09-02T14:33:41Z
+      subject for this bottle: {"name" => "hello--2.12.3.x86_64_linux.bottle.1.tar.gz",
+                                "digest" => {"sha256" => "ab40f400..."}}
+bundle bytes: 17409
+
+CASE2 tampered DSSE signature: correctly REJECTED
+      - attestation verification failed: invalid DSSE signature
+CASE3 wrong bottle digest: correctly REJECTED
+      - attestation verification failed: None of in-toto subjects matches artifact
+CASE4 wrong signing-repo policy (homebrew-cask): correctly REJECTED
+      - attestation verification failed: no trust policy for Homebrew/homebrew-cask
+CASE5 empty bundle list: correctly REJECTED
+      - no attestation bundle
+CASE6 tampered in-toto payload: correctly REJECTED
+      - attestation verification failed: invalid DSSE signature
